@@ -1,15 +1,16 @@
 # proxmox-amp-deploy
 
-Deploy [CubeCoders AMP](https://cubecoders.com/AMP) inside a Debian LXC container on Proxmox VE with one script.
+Deploy [CubeCoders AMP](https://cubecoders.com/AMP) inside a Debian LXC container on Proxmox VE in one interactive script.
 
 ## What it does
 
-1. Downloads the newest Debian 12 (or 13) LXC template via `pveam` if it isn't cached
-2. Creates an unprivileged container with `nesting=1,keyctl=1` (required for Docker-in-LXC)
-3. Installs SSH access, extra packages and an optional non-root user inside the container
-4. Installs AMP inside the container with the official GetAMP installer in unattended mode (`USE_ANSWERS=y`)
-5. Installs Docker inside the CT and configures AMP to create game-server instances as containers
-6. Waits for the web panel and prints the URL and generated credentials
+1. Asks for every container and AMP setting on the Proxmox shell (Enter accepts the `[default]`)
+2. Downloads the newest Debian 12 (or 13) LXC template via `pveam` if it isn't cached
+3. Creates an unprivileged container with `nesting=1,keyctl=1` (required for Docker-in-LXC)
+4. Installs SSH access, extra packages and an optional non-root user inside the container
+5. Installs AMP with the official GetAMP installer in unattended mode (`USE_ANSWERS=y`)
+6. Optionally installs Docker in the CT for containerised game-server instances
+7. Waits for the web panel and prints the URL and generated credentials
 
 ## Requirements
 
@@ -22,8 +23,10 @@ Copy the script to the Proxmox host and run it as root:
 
 ```bash
 scp deploy-amp.sh root@pve:/root/
-ssh root@pve 'bash /root/deploy-amp.sh'
+ssh -t root@pve 'bash /root/deploy-amp.sh'
 ```
+
+(`ssh -t` gives you a TTY so the prompts work.)
 
 Or clone and run:
 
@@ -32,85 +35,88 @@ curl -fsSLO https://raw.githubusercontent.com/bradleyshelley-cloud/proxmox-amp-d
 bash deploy-amp.sh
 ```
 
-## Configuration
+The script reads every answer from the terminal. It shows the storage pools, template storages and bridges it can see on the host to help you pick. At the end it prints a summary and asks for confirmation before creating anything.
 
-Every setting is an environment variable with a sensible default. Set them inline or export them before running:
+## Questions asked
 
-```bash
-CTID=110 CT_STORAGE=local-lvm CT_IP=dhcp bash deploy-amp.sh
-```
+### Container identity
 
-### Container
+| Prompt | Default |
+| --- | --- |
+| Container ID | next free ID starting at 110 |
+| Hostname | `amp` |
+| Description | `CubeCoders AMP - deployed by deploy-amp.sh` |
+| Tags (semicolon separated) | `amp` |
+| Resource pool | none |
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `CTID` | `110` | Proxmox container ID (must be free) |
-| `CT_HOSTNAME` | `amp` | Container hostname |
-| `CT_CORES` | `4` | CPU cores |
-| `CT_MEMORY` | `4096` | RAM in MiB |
-| `CT_SWAP` | `1024` | Swap in MiB |
-| `CT_DISK` | `64` | Root disk in GiB |
-| `CT_STORAGE` | `local-lvm` | Storage for the root filesystem |
-| `TEMPLATE_STORAGE` | `local` | Storage for the LXC template |
-| `DEBIAN_MAJOR` | `12` | Debian major version (`12` bookworm, `13` trixie) |
-| `CT_TEMPLATE` | *(auto)* | Exact template filename override |
-| `CT_ARCH` | `amd64` | Template architecture |
-| `CT_UNPRIVILEGED` | `1` | `1` unprivileged, `0` privileged |
-| `CT_ONBOOT` | `1` | Start container on host boot |
-| `CT_PROTECTION` | `0` | Proxmox protection flag |
-| `CT_TAGS` | `amp` | Semicolon-separated tags |
-| `CT_POOL` | *(empty)* | Proxmox resource pool |
-| `CT_DESCRIPTION` | *(set)* | Container description |
-| `CT_START` | `1` | Start the container after creation (needed for the install) |
-| `CT_IP` | `dhcp` | `dhcp` or a static CIDR string, e.g. `10.0.0.50/24,gw=10.0.0.1` |
-| `CT_BRIDGE` | `vmbr0` | Proxmox network bridge |
-| `CT_DNS` | `1.1.1.1` | Nameserver inside the container |
-| `CT_ROOT_PW` | *(empty)* | Optional root password in the container |
-| `CT_FEATURES` | *(auto)* | Extra LXC features, e.g. `nesting=1,keyctl=1,fuse=1` |
-| `CT_MPOINTS` | *(empty)* | Space-separated mount points, e.g. `local-lvm:32,mp=/data local-lvm:16,mp=/backup` |
-| `CT_CONFIG_EXTRA` | *(empty)* | Raw lines appended to `/etc/pve/lxc/<id>.conf` |
-| `CT_PACKAGES` | *(empty)* | Extra apt packages installed in the container |
+### Resources
+
+| Prompt | Default |
+| --- | --- |
+| CPU cores | `4` |
+| RAM in MiB | `4096` |
+| Swap in MiB | `1024` |
+| Root disk in GiB | `64` |
+| Root storage | first rootdir storage on the host |
+| Template storage | first vztmpl storage on the host |
+| Debian major version | `12` (bookworm; `13` = trixie) |
+| Exact template filename override | auto (newest) |
+| Architecture | `amd64` |
+
+### Container options
+
+| Prompt | Default |
+| --- | --- |
+| Unprivileged container | yes |
+| Start container on host boot | yes |
+| Proxmox protection flag | no |
+| LXC features | auto: `nesting=1,keyctl=1` with Docker, else `nesting=1` |
+
+### Network
+
+| Prompt | Default |
+| --- | --- |
+| IP mode | `dhcp` or `static` (static: `10.0.0.50/24,gw=10.0.0.1`) |
+| Network bridge | first `vmbr*` on the host |
+| Nameserver | `1.1.1.1` |
+| Root password inside the container | none |
+
+### Extra LXC configuration
+
+- **Mount points** — entered one per line (blank line ends), e.g. `local-lvm:128,mp=/ampdata`
+- **Raw config lines** — appended to `/etc/pve/lxc/<id>.conf`, one per line, e.g. `lxc.apparmor.profile: unconfined`
+- **Extra apt packages** — space separated
 
 ### SSH access
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `CT_SSH_ENABLE` | `y` | Install and configure `openssh-server` |
-| `CT_SSH_PUBKEY` | *(auto)* | Raw public key string |
-| `CT_SSH_KEY` | *(auto)* | Path to a public key file |
-| `CT_SSH_PORT` | `22` | SSH port |
-| `CT_SSH_USER` | *(empty)* | Optional non-root user, added to `sudo` and given the key |
-
-If no key is provided, the script looks for `~/.ssh/id_ed25519.pub` and `~/.ssh/id_rsa.pub`; with no key at all SSH allows password login.
+| Prompt | Default |
+| --- | --- |
+| Install and configure SSH | yes |
+| SSH public key for root | auto-detected from `/root/.ssh/*.pub`; blank = password login |
+| SSH port | `22` |
+| Non-root sudo user | none |
 
 ### AMP
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `AMP_PORT` | `8086` | ADS panel port |
-| `AMP_ADMIN_USER` | `admin` | ADS web panel username |
-| `AMP_ADMIN_PASS` | *(generated)* | ADS web panel password |
-| `AMP_SYS_PASS` | *(generated)* | Password of the Linux `amp` user |
-| `AMP_INSTALL_JAVA` | `y` | Install Java for Minecraft instances |
-| `AMP_INSTALL_SRCDSLIBS` | `y` | Install 32-bit C++ libraries for SteamCMD/Source servers |
-| `AMP_USE_DOCKER` | `y` | Install Docker in the CT and create container-based instances by default |
-| `AMP_HTTPS` | `n` | Set `y` to let GetAMP configure nginx + Let's Encrypt |
-| `AMP_EXT_HOSTNAME` | *(empty)* | Public DNS name, required when `AMP_HTTPS=y` |
-| `AMP_EMAIL` | *(empty)* | Let's Encrypt notification e-mail |
-| `AMP_LICENCE` | *(empty)* | CubeCoders licence key, activated via `ampinstmgr reactivate` after install |
+| Prompt | Default |
+| --- | --- |
+| Web panel port | `8086` |
+| Panel admin username | `admin` |
+| Panel admin password | hidden input, generated if blank |
+| `amp` Linux user password | hidden input, generated if blank |
+| Install Java | yes |
+| Install 32-bit SteamCMD libraries | yes |
+| Install Docker and run instances as containers | yes |
+| Configure HTTPS (nginx + Let's Encrypt) | no (asks for DNS name if yes) |
+| CubeCoders licence key | blank = activate later in the web UI |
 
-## Example: fully customised container
+## Non-interactive use
+
+Every prompt falls back to an environment variable, so you can preset any answer and still get the prompt with your value as the default:
 
 ```bash
-CTID=120 \
-CT_HOSTNAME=amp-prod \
-CT_IP='10.0.20.50/24,gw=10.0.20.1' \
-CT_MPOINTS='local-lvm:128,mp=/ampdata local-lvm:32,mp=/backup' \
-CT_PACKAGES='vim htop zabbix-agent' \
-CT_SSH_USER=admin \
-CT_CONFIG_EXTRA='lxc.apparmor.profile: unconfined
-lxc.cgroup2.devices.allow: c 226:0 rwm' \
-AMP_LICENCE=your-licence-key \
+CTID=120 CT_IP_MODE=static CT_IP_STATIC='10.0.20.50/24,gw=10.0.20.1' \
+CT_SSH_USER=admin AMP_LICENCE=your-key \
 bash deploy-amp.sh
 ```
 
@@ -124,6 +130,6 @@ bash deploy-amp.sh
 ## Notes
 
 - AMP is installed using the official GetAMP script: <https://getamp.sh>
-- With `AMP_USE_DOCKER=y`, AMP instances are created as Docker containers inside the LXC. If you prefer host-style (bare-metal) instances, run with `AMP_USE_DOCKER=n`.
 - Docker inside an unprivileged Proxmox LXC requires `nesting` and `keyctl`; both are set automatically.
 - Containerised AMP is community work: the official `cubecoders/amp` image is marked unsupported. This script uses the vendor installer inside the CT rather than that image.
+- Custom lines in `CT_CONFIG_EXTRA` are appended verbatim to the CT config; an invalid line stops the container from starting. Check with `pct config <id>` if that happens.
