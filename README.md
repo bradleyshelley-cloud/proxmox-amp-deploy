@@ -6,9 +6,10 @@ Deploy [CubeCoders AMP](https://cubecoders.com/AMP) inside a Debian LXC containe
 
 1. Downloads the newest Debian 12 (or 13) LXC template via `pveam` if it isn't cached
 2. Creates an unprivileged container with `nesting=1,keyctl=1` (required for Docker-in-LXC)
-3. Installs AMP inside the container with the official GetAMP installer in unattended mode (`USE_ANSWERS=y`)
-4. Installs Docker inside the CT and configures AMP to create game-server instances as containers
-5. Waits for the web panel and prints the URL and generated credentials
+3. Installs SSH access, extra packages and an optional non-root user inside the container
+4. Installs AMP inside the container with the official GetAMP installer in unattended mode (`USE_ANSWERS=y`)
+5. Installs Docker inside the CT and configures AMP to create game-server instances as containers
+6. Waits for the web panel and prints the URL and generated credentials
 
 ## Requirements
 
@@ -52,10 +53,35 @@ CTID=110 CT_STORAGE=local-lvm CT_IP=dhcp bash deploy-amp.sh
 | `CT_STORAGE` | `local-lvm` | Storage for the root filesystem |
 | `TEMPLATE_STORAGE` | `local` | Storage for the LXC template |
 | `DEBIAN_MAJOR` | `12` | Debian major version (`12` bookworm, `13` trixie) |
+| `CT_TEMPLATE` | *(auto)* | Exact template filename override |
+| `CT_ARCH` | `amd64` | Template architecture |
+| `CT_UNPRIVILEGED` | `1` | `1` unprivileged, `0` privileged |
+| `CT_ONBOOT` | `1` | Start container on host boot |
+| `CT_PROTECTION` | `0` | Proxmox protection flag |
+| `CT_TAGS` | `amp` | Semicolon-separated tags |
+| `CT_POOL` | *(empty)* | Proxmox resource pool |
+| `CT_DESCRIPTION` | *(set)* | Container description |
+| `CT_START` | `1` | Start the container after creation (needed for the install) |
 | `CT_IP` | `dhcp` | `dhcp` or a static CIDR string, e.g. `10.0.0.50/24,gw=10.0.0.1` |
 | `CT_BRIDGE` | `vmbr0` | Proxmox network bridge |
 | `CT_DNS` | `1.1.1.1` | Nameserver inside the container |
 | `CT_ROOT_PW` | *(empty)* | Optional root password in the container |
+| `CT_FEATURES` | *(auto)* | Extra LXC features, e.g. `nesting=1,keyctl=1,fuse=1` |
+| `CT_MPOINTS` | *(empty)* | Space-separated mount points, e.g. `local-lvm:32,mp=/data local-lvm:16,mp=/backup` |
+| `CT_CONFIG_EXTRA` | *(empty)* | Raw lines appended to `/etc/pve/lxc/<id>.conf` |
+| `CT_PACKAGES` | *(empty)* | Extra apt packages installed in the container |
+
+### SSH access
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CT_SSH_ENABLE` | `y` | Install and configure `openssh-server` |
+| `CT_SSH_PUBKEY` | *(auto)* | Raw public key string |
+| `CT_SSH_KEY` | *(auto)* | Path to a public key file |
+| `CT_SSH_PORT` | `22` | SSH port |
+| `CT_SSH_USER` | *(empty)* | Optional non-root user, added to `sudo` and given the key |
+
+If no key is provided, the script looks for `~/.ssh/id_ed25519.pub` and `~/.ssh/id_rsa.pub`; with no key at all SSH allows password login.
 
 ### AMP
 
@@ -72,6 +98,21 @@ CTID=110 CT_STORAGE=local-lvm CT_IP=dhcp bash deploy-amp.sh
 | `AMP_EXT_HOSTNAME` | *(empty)* | Public DNS name, required when `AMP_HTTPS=y` |
 | `AMP_EMAIL` | *(empty)* | Let's Encrypt notification e-mail |
 | `AMP_LICENCE` | *(empty)* | CubeCoders licence key, activated via `ampinstmgr reactivate` after install |
+
+## Example: fully customised container
+
+```bash
+CTID=120 \
+CT_HOSTNAME=amp-prod \
+CT_IP='10.0.20.50/24,gw=10.0.20.1' \
+CT_MPOINTS='local-lvm:128,mp=/ampdata local-lvm:32,mp=/backup' \
+CT_PACKAGES='vim htop zabbix-agent' \
+CT_SSH_USER=admin \
+CT_CONFIG_EXTRA='lxc.apparmor.profile: unconfined
+lxc.cgroup2.devices.allow: c 226:0 rwm' \
+AMP_LICENCE=your-licence-key \
+bash deploy-amp.sh
+```
 
 ## After deployment
 
