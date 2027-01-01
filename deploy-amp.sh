@@ -2,144 +2,296 @@
 # =============================================================================
 #  deploy-amp.sh
 #
-#  Deploy CubeCoders AMP (https://cubecoders.com/AMP) inside a Debian LXC
-#  container on Proxmox VE.
+#  Interactive deployment of CubeCoders AMP (https://cubecoders.com/AMP) in a
+#  Debian LXC container on Proxmox VE.
 #
 #  Run on the PROXMOX HOST as root:
 #      scp deploy-amp.sh root@pve:/root/
 #      ssh root@pve 'bash /root/deploy-amp.sh'
 #
+#  Every setting is asked for on the shell. Press Enter to accept the value in
+#  [brackets]. Any CT_* / AMP_* variable already exported in the environment
+#  becomes the default for its question.
+#
 #  What it does
 #    1. Picks the newest Debian 12 (or 13) LXC template, downloads it if needed
 #    2. Creates an unprivileged LXC container (nesting + keyctl enabled)
 #    3. Installs SSH access, extra packages and an optional non-root user
-#    4. Installs AMP inside it with the official GetAMP installer in
-#       unattended mode (USE_ANSWERS=y)
-#    5. Optionally installs Docker inside the CT, so AMP creates every game
-#       server as a Docker container ("container" instances)
-#    6. Waits until the AMP web panel answers on port 8086
-#
-#  Everything is configurable through the variables below (or the environment).
+#    4. Installs AMP with the official GetAMP installer in unattended mode
+#    5. Optionally installs Docker inside the CT for containerised instances
+#    6. Waits until the AMP web panel answers and prints the access details
 # =============================================================================
 
 set -euo pipefail
 
-# ----------------------------------------------------------------------------
-#  Container settings
-# ----------------------------------------------------------------------------
-CTID="${CTID:-110}"                          # Proxmox container ID (must be free)
-CT_HOSTNAME="${CT_HOSTNAME:-amp}"
-CT_CORES="${CT_CORES:-4}"
-CT_MEMORY="${CT_MEMORY:-4096}"               # MiB
-CT_SWAP="${CT_SWAP:-1024}"                   # MiB
-CT_DISK="${CT_DISK:-64}"                     # GiB (game servers need room)
-CT_STORAGE="${CT_STORAGE:-local-lvm}"        # storage for the rootfs
-TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}" # storage for the vztmpl
-DEBIAN_MAJOR="${DEBIAN_MAJOR:-12}"           # 12 = bookworm, 13 = trixie
-
-CT_TEMPLATE="${CT_TEMPLATE:-}"               # exact template filename override, e.g.
-                                             # debian-12-standard_12.7-1_amd64.tar.zst
-CT_ARCH="${CT_ARCH:-amd64}"
-CT_UNPRIVILEGED="${CT_UNPRIVILEGED:-1}"      # 1 = unprivileged, 0 = privileged
-CT_ONBOOT="${CT_ONBOOT:-1}"
-CT_PROTECTION="${CT_PROTECTION:-0}"
-CT_TAGS="${CT_TAGS:-amp}"                    # semicolon separated, e.g. "amp;games"
-CT_POOL="${CT_POOL:-}"                       # optional Proxmox resource pool
-CT_DESCRIPTION="${CT_DESCRIPTION:-CubeCoders AMP - deployed by deploy-amp.sh}"
-CT_START="${CT_START:-1}"                    # start the CT at the end (1/0)
-
-# "dhcp"  -> ip=dhcp
-# static  -> "10.0.0.50/24,gw=10.0.0.1"
-CT_IP="${CT_IP:-dhcp}"
-CT_BRIDGE="${CT_BRIDGE:-vmbr0}"
-CT_DNS="${CT_DNS:-1.1.1.1}"
-CT_ROOT_PW="${CT_ROOT_PW:-}"                 # optional root password in the CT
-
-CT_FEATURES="${CT_FEATURES:-}"               # default: nesting=1 (+keyctl=1 for Docker)
-CT_MPOINTS="${CT_MPOINTS:-}"                 # space separated mount points, e.g.
-                                             # "local-lvm:32,mp=/data local-lvm:16,mp=/backup"
-CT_CONFIG_EXTRA="${CT_CONFIG_EXTRA:-}"       # raw lines appended to /etc/pve/lxc/<id>.conf
-CT_PACKAGES="${CT_PACKAGES:-}"               # extra apt packages installed inside the CT
-
-# ----------------------------------------------------------------------------
-#  SSH access to the container
-# ----------------------------------------------------------------------------
-CT_SSH_ENABLE="${CT_SSH_ENABLE:-y}"          # y = install & configure openssh-server
-CT_SSH_PUBKEY="${CT_SSH_PUBKEY:-}"           # raw public key string (wins over CT_SSH_KEY)
-CT_SSH_KEY="${CT_SSH_KEY:-}"                 # path to a public key file
-                                             # (auto-detects ~/.ssh/id_ed25519.pub / id_rsa.pub)
-CT_SSH_PORT="${CT_SSH_PORT:-22}"
-CT_SSH_USER="${CT_SSH_USER:-}"               # optional non-root user with sudo + your key
-
-# ----------------------------------------------------------------------------
-#  AMP settings
-# ----------------------------------------------------------------------------
-AMP_PORT="${AMP_PORT:-8086}"                 # default ADS panel port set by GetAMP
-AMP_ADMIN_USER="${AMP_ADMIN_USER:-admin}"
-AMP_ADMIN_PASS="${AMP_ADMIN_PASS:-}"         # generated if empty
-AMP_SYS_PASS="${AMP_SYS_PASS:-}"             # password of the 'amp' Linux user
-AMP_INSTALL_JAVA="${AMP_INSTALL_JAVA:-y}"    # Java for Minecraft instances
-AMP_INSTALL_SRCDSLIBS="${AMP_INSTALL_SRCDSLIBS:-y}" # 32-bit libs for SteamCMD
-AMP_USE_DOCKER="${AMP_USE_DOCKER:-y}"        # y = Docker in the CT + containerised
-                                             #     AMP instances
-AMP_HTTPS="${AMP_HTTPS:-n}"                  # y = nginx + Let's Encrypt (needs DNS)
-AMP_EXT_HOSTNAME="${AMP_EXT_HOSTNAME:-}"     # domain, required when AMP_HTTPS=y
-AMP_EMAIL="${AMP_EMAIL:-}"                   # Let's Encrypt e-mail (optional)
-AMP_LICENCE="${AMP_LICENCE:-}"               # optional, activated after install
-
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Helpers
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 log()  { printf '\033[1;34m[deploy-amp]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[deploy-amp] WARN:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[deploy-amp] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 gen_pw(){ openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-20; }
+section(){ printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
 
-# ----------------------------------------------------------------------------
-#  Pre-flight checks
-# ----------------------------------------------------------------------------
+# ask VAR "prompt" [default]
+ask() {
+  local __var="$1" __prompt="$2" __def="${3-}" __ans=""
+  [[ -n "$__def" ]] && __prompt="${__prompt} [${__def}]"
+  read -r -p "  ${__prompt}: " __ans || true
+  printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+
+# ask_yn VAR "prompt" [default y|n]
+ask_yn() {
+  local __var="$1" __prompt="$2" __def="${3:-n}" __ans=""
+  while :; do
+    read -r -p "  ${__prompt} (y/n) [${__def}]: " __ans || true
+    __ans="${__ans:-$__def}"
+    case "${__ans,,}" in
+      y|yes) printf -v "$__var" 'y'; return 0 ;;
+      n|no)  printf -v "$__var" 'n'; return 0 ;;
+      *) echo "  Please answer y or n." ;;
+    esac
+  done
+}
+
+# ask_secret VAR "prompt" [default]   (input hidden, Enter accepts default)
+ask_secret() {
+  local __var="$1" __prompt="$2" __def="${3-}" __ans=""
+  read -r -s -p "  ${__prompt} (blank = ${__def:+default}${__def:-generated}): " __ans || true
+  echo
+  printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+
+# ---------------------------------------------------------------------------
+#  Pre-flight: must be the Proxmox host, root
+# ---------------------------------------------------------------------------
 [[ ${EUID} -eq 0 ]] || die "Run this script as root on the Proxmox VE host."
 command -v pct   >/dev/null 2>&1 || die "pct not found - this is not a Proxmox VE host."
 command -v pveam >/dev/null 2>&1 || die "pveam not found - this is not a Proxmox VE host."
 
-if pct status "$CTID" >/dev/null 2>&1; then
-  die "CT $CTID already exists. Choose another CTID, e.g.:  CTID=111 $0"
-fi
+# ---------------------------------------------------------------------------
+#  Host discovery (used for defaults / validation)
+# ---------------------------------------------------------------------------
+mapfile -t ROOTDIR_STORES < <(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 {print $1}')
+mapfile -t TMPL_STORES    < <(pvesm status -content vztmpl  2>/dev/null | awk 'NR>1 {print $1}')
+mapfile -t BRIDGES        < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^vmbr' || true)
 
-[[ -n "$AMP_ADMIN_PASS" ]] || AMP_ADMIN_PASS="$(gen_pw)"
-[[ -n "$AMP_SYS_PASS"   ]] || AMP_SYS_PASS="$(gen_pw)"
+DEFAULT_CTID=110
+while pct status "$DEFAULT_CTID" >/dev/null 2>&1; do DEFAULT_CTID=$((DEFAULT_CTID + 1)); done
 
-if [[ "$AMP_HTTPS" == "y" && -z "$AMP_EXT_HOSTNAME" ]]; then
-  die "AMP_HTTPS=y needs AMP_EXT_HOSTNAME to be set (a public DNS name)."
-fi
+DEFAULT_STORAGE="${ROOTDIR_STORES[0]:-local-lvm}"
+DEFAULT_TMPL_STORAGE="${TMPL_STORES[0]:-local}"
+DEFAULT_BRIDGE="${BRIDGES[0]:-vmbr0}"
 
-# --- SSH public key: explicit string > file > auto-detect --------------------
+printf '\n'
+printf '===========================================================================\n'
+printf ' CubeCoders AMP - interactive Proxmox LXC deployment\n'
+printf '===========================================================================\n'
+printf ' Press Enter to accept the value in [brackets].\n'
+printf ' Available rootdir storages : %s\n' "${ROOTDIR_STORES[*]:-none}"
+printf ' Available template storages: %s\n' "${TMPL_STORES[*]:-none}"
+printf ' Available bridges          : %s\n' "${BRIDGES[*]:-none}"
+printf '===========================================================================\n'
+
+# ---------------------------------------------------------------------------
+#  1. Container identity
+# ---------------------------------------------------------------------------
+section "1/7  Container identity"
+
+while :; do
+  ask CTID "Container ID" "${CTID:-$DEFAULT_CTID}"
+  [[ "$CTID" =~ ^[0-9]+$ ]] || { echo "  Must be a number."; continue; }
+  if pct status "$CTID" >/dev/null 2>&1; then echo "  CT $CTID already exists."; continue; fi
+  break
+done
+
+ask CT_HOSTNAME "Hostname"        "${CT_HOSTNAME:-amp}"
+ask CT_DESCRIPTION "Description"  "${CT_DESCRIPTION:-CubeCoders AMP - deployed by deploy-amp.sh}"
+ask CT_TAGS "Tags (semicolon separated)" "${CT_TAGS:-amp}"
+ask CT_POOL "Resource pool (blank = none)" "${CT_POOL:-}"
+
+# ---------------------------------------------------------------------------
+#  2. Resources
+# ---------------------------------------------------------------------------
+section "2/7  Resources"
+
+ask CT_CORES  "CPU cores"        "${CT_CORES:-4}"
+ask CT_MEMORY "RAM in MiB"       "${CT_MEMORY:-4096}"
+ask CT_SWAP   "Swap in MiB"      "${CT_SWAP:-1024}"
+ask CT_DISK   "Root disk in GiB" "${CT_DISK:-64}"
+ask CT_STORAGE "Root storage"    "${CT_STORAGE:-$DEFAULT_STORAGE}"
+ask TEMPLATE_STORAGE "Template storage" "${TEMPLATE_STORAGE:-$DEFAULT_TMPL_STORAGE}"
+ask DEBIAN_MAJOR "Debian major version (12 = bookworm, 13 = trixie)" "${DEBIAN_MAJOR:-12}"
+ask CT_TEMPLATE "Exact template filename override (blank = auto)" "${CT_TEMPLATE:-}"
+ask CT_ARCH "Architecture"       "${CT_ARCH:-amd64}"
+
+# validate storage choices
+for s in "$CT_STORAGE" "$TEMPLATE_STORAGE"; do
+  pvesm status -content rootdir,vztmpl 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$s" \
+    || warn "Storage '${s}' not found in pvesm status - continuing, pct may fail."
+done
+
+# ---------------------------------------------------------------------------
+#  3. Container options
+# ---------------------------------------------------------------------------
+section "3/7  Container options"
+
+ask_yn CT_UNPRIVILEGED_YN "Unprivileged container" "${CT_UNPRIVILEGED_YN:-y}"
+if [[ "$CT_UNPRIVILEGED_YN" == "y" ]]; then CT_UNPRIVILEGED=1; else CT_UNPRIVILEGED=0; fi
+
+ask_yn CT_ONBOOT_YN "Start container on host boot" "${CT_ONBOOT_YN:-y}"
+[[ "$CT_ONBOOT_YN" == "y" ]] && CT_ONBOOT=1 || CT_ONBOOT=0
+
+ask_yn CT_PROTECTION_YN "Enable Proxmox protection flag (blocks destroy)" "${CT_PROTECTION_YN:-n}"
+[[ "$CT_PROTECTION_YN" == "y" ]] && CT_PROTECTION=1 || CT_PROTECTION=0
+
+ask CT_FEATURES "LXC features (blank = auto: nesting=1 + keyctl=1 when Docker)" "${CT_FEATURES:-}"
+
+# ---------------------------------------------------------------------------
+#  4. Network
+# ---------------------------------------------------------------------------
+section "4/7  Network"
+
+while :; do
+  ask CT_IP_MODE "IP mode: dhcp or static" "${CT_IP_MODE:-dhcp}"
+  case "${CT_IP_MODE,,}" in
+    dhcp)   CT_IP="dhcp"; break ;;
+    static)
+      ask CT_IP_STATIC "Static IP as CIDR,gw (e.g. 10.0.0.50/24,gw=10.0.0.1)" "${CT_IP_STATIC:-}"
+      [[ -n "$CT_IP_STATIC" ]] || { echo "  A static address is required."; continue; }
+      CT_IP="$CT_IP_STATIC"; break ;;
+    *) echo "  Answer 'dhcp' or 'static'." ;;
+  esac
+done
+
+ask CT_BRIDGE "Network bridge"  "${CT_BRIDGE:-$DEFAULT_BRIDGE}"
+ask CT_DNS    "Nameserver"     "${CT_DNS:-1.1.1.1}"
+ask_secret CT_ROOT_PW "Root password inside the container (blank = none, key-only SSH)" "${CT_ROOT_PW:-}"
+
+# ---------------------------------------------------------------------------
+#  5. Extra LXC configuration
+# ---------------------------------------------------------------------------
+section "5/7  Extra LXC configuration"
+
+echo "  Extra mount points - one per line, blank to finish."
+echo "  Example: local-lvm:128,mp=/ampdata"
+CT_MPOINTS=""
+while :; do
+  read -r -p "  mount point: " _mp || true
+  [[ -z "$_mp" ]] && break
+  CT_MPOINTS+="${CT_MPOINTS:+ }$_mp"
+done
+
+echo "  Raw lines for /etc/pve/lxc/${CTID}.conf - one per line, blank to finish."
+echo "  Example: lxc.apparmor.profile: unconfined"
+CT_CONFIG_EXTRA=""
+while :; do
+  read -r -p "  config line: " _ln || true
+  [[ -z "$_ln" ]] && break
+  CT_CONFIG_EXTRA+="${CT_CONFIG_EXTRA:+$'\n'}$_ln"
+done
+
+ask CT_PACKAGES "Extra apt packages to install in the CT (space separated)" "${CT_PACKAGES:-}"
+
+# ---------------------------------------------------------------------------
+#  6. SSH access
+# ---------------------------------------------------------------------------
+section "6/7  SSH access to the container"
+
+ask_yn CT_SSH_ENABLE "Install and configure SSH" "${CT_SSH_ENABLE:-y}"
+
+CT_SSH_PUBKEY="${CT_SSH_PUBKEY:-}"
+CT_SSH_PORT="${CT_SSH_PORT:-22}"
+CT_SSH_USER="${CT_SSH_USER:-}"
+
 if [[ "$CT_SSH_ENABLE" == "y" ]]; then
-  if [[ -z "$CT_SSH_PUBKEY" && -n "$CT_SSH_KEY" ]]; then
-    [[ -r "$CT_SSH_KEY" ]] || die "CT_SSH_KEY='$CT_SSH_KEY' is not readable."
-    CT_SSH_PUBKEY="$(head -n1 "$CT_SSH_KEY")"
-  fi
   if [[ -z "$CT_SSH_PUBKEY" ]]; then
     for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" \
              "/root/.ssh/id_ed25519.pub" "/root/.ssh/id_rsa.pub"; do
-      [[ -r "$k" ]] && { CT_SSH_PUBKEY="$(head -n1 "$k")"; log "Using SSH key from $k"; break; }
+      [[ -r "$k" ]] && { CT_SSH_PUBKEY="$(head -n1 "$k")"; break; }
     done
   fi
-  if [[ -z "$CT_SSH_PUBKEY" ]]; then
-    warn "No SSH public key found - SSH will allow password login instead."
-  fi
+  ask CT_SSH_PUBKEY "SSH public key for root (blank = password login)" "$CT_SSH_PUBKEY"
+  ask CT_SSH_PORT   "SSH port" "${CT_SSH_PORT}"
+  ask CT_SSH_USER   "Non-root sudo user (blank = none)" "${CT_SSH_USER}"
 fi
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+#  7. AMP
+# ---------------------------------------------------------------------------
+section "7/7  CubeCoders AMP"
+
+ask AMP_PORT "Web panel port" "${AMP_PORT:-8086}"
+ask AMP_ADMIN_USER "Panel admin username" "${AMP_ADMIN_USER:-admin}"
+ask_secret AMP_ADMIN_PASS "Panel admin password" "${AMP_ADMIN_PASS:-$(gen_pw)}"
+ask_secret AMP_SYS_PASS   "Password of the 'amp' Linux user" "${AMP_SYS_PASS:-$(gen_pw)}"
+
+ask_yn AMP_INSTALL_JAVA_YN "Install Java (Minecraft instances)" "${AMP_INSTALL_JAVA_YN:-y}"
+[[ "$AMP_INSTALL_JAVA_YN" == "y" ]] && AMP_INSTALL_JAVA=y || AMP_INSTALL_JAVA=n
+
+ask_yn AMP_INSTALL_SRCDSLIBS_YN "Install 32-bit libraries for SteamCMD/Source servers" "${AMP_INSTALL_SRCDSLIBS_YN:-y}"
+[[ "$AMP_INSTALL_SRCDSLIBS_YN" == "y" ]] && AMP_INSTALL_SRCDSLIBS=y || AMP_INSTALL_SRCDSLIBS=n
+
+ask_yn AMP_USE_DOCKER_YN "Install Docker in the CT and run AMP instances as containers" "${AMP_USE_DOCKER_YN:-y}"
+[[ "$AMP_USE_DOCKER_YN" == "y" ]] && AMP_USE_DOCKER=y || AMP_USE_DOCKER=n
+
+ask_yn AMP_HTTPS_YN "Configure nginx + Let's Encrypt HTTPS" "${AMP_HTTPS_YN:-n}"
+[[ "$AMP_HTTPS_YN" == "y" ]] && AMP_HTTPS=y || AMP_HTTPS=n
+
+AMP_EXT_HOSTNAME="${AMP_EXT_HOSTNAME:-}"
+AMP_EMAIL="${AMP_EMAIL:-}"
+if [[ "$AMP_HTTPS" == "y" ]]; then
+  while [[ -z "$AMP_EXT_HOSTNAME" ]]; do
+    ask AMP_EXT_HOSTNAME "Public DNS name for the panel" "$AMP_EXT_HOSTNAME"
+  done
+  ask AMP_EMAIL "Let's Encrypt e-mail (optional)" "$AMP_EMAIL"
+fi
+
+ask AMP_LICENCE "CubeCoders licence key (blank = activate later in the web UI)" "${AMP_LICENCE:-}"
+
+# ---------------------------------------------------------------------------
+#  Summary / confirmation
+# ---------------------------------------------------------------------------
+if [[ -z "$CT_FEATURES" ]]; then
+  if [[ "$AMP_USE_DOCKER" == "y" ]]; then CT_FEATURES="nesting=1,keyctl=1"; else CT_FEATURES="nesting=1"; fi
+fi
+
+echo
+echo "==========================================================================="
+echo " Summary"
+echo "==========================================================================="
+printf ' Container     : CT %s (%s)  %s\n' "$CTID" "$CT_HOSTNAME" \
+       "$([[ "$CT_UNPRIVILEGED" == 1 ]] && echo unprivileged || echo privileged)"
+printf ' Resources     : %s cores, %s MiB RAM, %s MiB swap, %s GiB disk on %s\n' \
+       "$CT_CORES" "$CT_MEMORY" "$CT_SWAP" "$CT_DISK" "$CT_STORAGE"
+printf ' Template      : Debian %s %s%s\n' "$DEBIAN_MAJOR" "$CT_ARCH" \
+       "${CT_TEMPLATE:+ ($CT_TEMPLATE)}"
+printf ' Features      : %s\n' "$CT_FEATURES"
+printf ' Network       : %s on %s, DNS %s\n' "$CT_IP" "$CT_BRIDGE" "$CT_DNS"
+printf ' Tags / pool   : %s / %s\n' "$CT_TAGS" "${CT_POOL:-none}"
+printf ' Mount points  : %s\n' "${CT_MPOINTS:-none}"
+printf ' Extra config  : %s\n' "${CT_CONFIG_EXTRA:+set (${#CT_CONFIG_EXTRA} chars)}${CT_CONFIG_EXTRA:-none}"
+printf ' Extra packages: %s\n' "${CT_PACKAGES:-none}"
+printf ' SSH           : %s, port %s, user %s, key %s\n' "$CT_SSH_ENABLE" "$CT_SSH_PORT" \
+       "${CT_SSH_USER:-root}" "$([[ -n "$CT_SSH_PUBKEY" ]] && echo yes || echo no)"
+printf ' AMP           : panel port %s, admin %s, docker %s, https %s, licence %s\n' \
+       "$AMP_PORT" "$AMP_ADMIN_USER" "$AMP_USE_DOCKER" "$AMP_HTTPS" \
+       "$([[ -n "$AMP_LICENCE" ]] && echo yes || echo no)"
+echo "==========================================================================="
+
+ask_yn PROCEED "Create this container and install AMP" "y"
+[[ "$PROCEED" == "y" ]] || die "Aborted by user - nothing was changed."
+
+# ---------------------------------------------------------------------------
 #  Template
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 if [[ -n "$CT_TEMPLATE" ]]; then
   TEMPLATE="$CT_TEMPLATE"
   log "Using template override: ${TEMPLATE}"
 else
   log "Looking up a Debian ${DEBIAN_MAJOR} LXC template ..."
   pveam update >/dev/null 2>&1 || true
-
   TEMPLATE="$(pveam available --section system 2>/dev/null \
               | awk '{print $2}' \
               | grep -E "^debian-${DEBIAN_MAJOR}-standard_.*_${CT_ARCH}" \
@@ -154,18 +306,9 @@ else
   log "Template ${TEMPLATE} already present."
 fi
 
-# ----------------------------------------------------------------------------
-#  Container
-# ----------------------------------------------------------------------------
-if [[ -z "$CT_FEATURES" ]]; then
-  if [[ "$AMP_USE_DOCKER" == "y" ]]; then
-    # keyctl is needed for Docker inside an unprivileged Proxmox LXC
-    CT_FEATURES="nesting=1,keyctl=1"
-  else
-    CT_FEATURES="nesting=1"
-  fi
-fi
-
+# ---------------------------------------------------------------------------
+#  Container creation
+# ---------------------------------------------------------------------------
 if [[ "$CT_IP" == "dhcp" ]]; then
   NET0="name=eth0,bridge=${CT_BRIDGE},ip=dhcp,type=veth"
 else
@@ -215,10 +358,8 @@ if [[ -n "$CT_CONFIG_EXTRA" ]]; then
   } >> "/etc/pve/lxc/${CTID}.conf"
 fi
 
-if [[ "$CT_START" == "1" ]]; then
-  log "Starting CT ${CTID} ..."
-  pct start "$CTID"
-fi
+log "Starting CT ${CTID} ..."
+pct start "$CTID"
 
 log "Waiting for network inside the container ..."
 for i in $(seq 1 60); do
@@ -229,9 +370,9 @@ for i in $(seq 1 60); do
   [[ $i -eq 60 ]] && die "CT ${CTID} has no outbound network - check bridge/IP settings."
 done
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Files pushed into the container
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 VARS_FILE="$(mktemp /tmp/amp-vars.XXXXXX.sh)"
 INNER="$(mktemp /tmp/amp-inner.XXXXXX.sh)"
 trap 'rm -f "$VARS_FILE" "$INNER"' EXIT
@@ -323,15 +464,15 @@ log "Pushing configuration and installer into CT ${CTID} ..."
 pct push "$CTID" "$VARS_FILE" /root/amp-vars.sh --perm 0600
 pct push "$CTID" "$INNER"     /root/amp-install.sh --perm 0700
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Install AMP inside the container
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 log "Installing AMP inside CT ${CTID} - this takes several minutes ..."
 pct exec "$CTID" -- bash /root/amp-install.sh
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Optional licence activation
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 if [[ -n "$AMP_LICENCE" ]]; then
   log "Activating AMP licence on ADS01 ..."
   pct exec "$CTID" -- su -l amp -c "ampinstmgr stop ADS01"           || true
@@ -340,9 +481,9 @@ if [[ -n "$AMP_LICENCE" ]]; then
   pct exec "$CTID" -- su -l amp -c "ampinstmgr start ADS01"          || true
 fi
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Wait for the AMP panel
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 log "Waiting for the AMP web panel on port ${AMP_PORT} ..."
 PANEL_UP=no
 for i in $(seq 1 60); do
@@ -356,9 +497,9 @@ done
 CT_ADDR="$(pct exec "$CTID" -- bash -c \
   "ip -4 -o addr show dev eth0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1" 2>/dev/null || true)"
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  Summary
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 echo
 echo "==========================================================================="
 echo " CubeCoders AMP deployment finished"
